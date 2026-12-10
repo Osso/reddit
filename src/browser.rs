@@ -13,6 +13,15 @@ use std::process::Command;
 
 const ORIGIN: &str = "https://www.reddit.com";
 
+/// Opens the IIFE + `try` block that wraps every page-context XHR snippet.
+const XHR_SNIPPET_START: &str = "(function(){try{";
+/// Closes the `try` block, reporting thrown exceptions as an `__err` marker.
+const XHR_SNIPPET_END: &str = "}catch(e){return {__err:-1,__msg:String(e)};}})()";
+/// Error marker returned for a non-success HTTP status.
+const STATUS_ERR: &str = "{__err:x.status}";
+/// Parses the response body, treating a non-JSON success body as `{ok:true}`.
+const PARSE_OR_OK: &str = "try{return JSON.parse(x.responseText)}catch(e){return {ok:true}}";
+
 /// A live browser session: the logged-in user and their modhash (CSRF token for
 /// write actions).
 pub struct Session {
@@ -55,41 +64,42 @@ pub fn login_session() -> Result<Session> {
 /// GET a listing/info endpoint as JSON (`.json` is appended automatically).
 pub fn get(endpoint: &str) -> Result<Value> {
     let url = to_json_url(endpoint);
-    let js = format!(
-        "(function(){{try{{\
-            var x=new XMLHttpRequest();\
-            x.open('GET',{url},false);\
-            x.withCredentials=true;\
-            x.setRequestHeader('Accept','application/json');\
-            x.send();\
-            if(x.status!==200)return {{__err:x.status}};\
-            return JSON.parse(x.responseText);\
-        }}catch(e){{return {{__err:-1,__msg:String(e)}};}}}})()",
+    let body = format!(
+        "var x=new XMLHttpRequest();\
+         x.open('GET',{url},false);\
+         x.withCredentials=true;\
+         x.setRequestHeader('Accept','application/json');\
+         x.send();\
+         if(x.status!==200)return {STATUS_ERR};\
+         return JSON.parse(x.responseText);",
         url = js_string(&url),
     );
-    check_err(eval_json(&js)?, endpoint)
+    check_err(eval_json(&wrap_xhr_snippet(&body))?, endpoint)
 }
 
 /// POST a form-encoded action to `/api/*`, attaching the modhash for CSRF.
 pub fn post_form(endpoint: &str, params: &[(&str, &str)], modhash: &str) -> Result<Value> {
     let body = encode_form(params, modhash);
     let url = format!("{ORIGIN}{endpoint}");
-    let js = format!(
-        "(function(){{try{{\
-            var x=new XMLHttpRequest();\
-            x.open('POST',{url},false);\
-            x.withCredentials=true;\
-            x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');\
-            x.setRequestHeader('X-Modhash',{mh});\
-            x.send({body});\
-            if(x.status<200||x.status>=300)return {{__err:x.status}};\
-            try{{return JSON.parse(x.responseText)}}catch(e){{return {{ok:true}}}}\
-        }}catch(e){{return {{__err:-1,__msg:String(e)}};}}}})()",
+    let snippet_body = format!(
+        "var x=new XMLHttpRequest();\
+         x.open('POST',{url},false);\
+         x.withCredentials=true;\
+         x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');\
+         x.setRequestHeader('X-Modhash',{mh});\
+         x.send({body});\
+         if(x.status<200||x.status>=300)return {STATUS_ERR};\
+         {PARSE_OR_OK}",
         url = js_string(&url),
         mh = js_string(modhash),
         body = js_string(&body),
     );
-    check_err(eval_json(&js)?, endpoint)
+    check_err(eval_json(&wrap_xhr_snippet(&snippet_body))?, endpoint)
+}
+
+/// Wraps XHR statements in the IIFE/`try` envelope shared by all snippets.
+fn wrap_xhr_snippet(body: &str) -> String {
+    format!("{XHR_SNIPPET_START}{body}{XHR_SNIPPET_END}")
 }
 
 /// Builds the `key=value&...&uh=<modhash>&api_type=json` request body.
